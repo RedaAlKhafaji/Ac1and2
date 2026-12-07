@@ -116,8 +116,10 @@ class TCLCloud:
             desired_state = {
                 "powerSwitch": 1,
                 "power": "on",
-                "workMode": 4,           # 0=Auto, 1=Cool, 2=Dry, 3=Fan, 4=Heat
-                "targetTemperature": 27,
+                "workMode": 4,             # 0=Auto, 1=Cool, 2=Dry, 3=Fan, 4=Heat
+                "targetTemperature": 30,
+                "verticalDirection": 1,    # 1 = Up-Down swing ON (0 = Off)
+                "horizontalDirection": 1,  # 1 = Left-Right swing ON (0 = Off)
                 "generatorMode": 0, 
                 "turbo": 1
             }
@@ -183,7 +185,7 @@ def main():
             else:
                 if is_grid_online != last_grid_state:
                     if is_grid_online:
-                        logging.info("Grid is ON -> Turning AC ON (Heat Mode 22°C, Grid Mode, Turbo Enabled)")
+                        logging.info("Grid is ON -> Turning AC ON (Heat Mode 30°C, Swing Up-Down/Left-Right ON, Grid Mode, Turbo Enabled)")
                     else:
                         logging.info("Grid is OFF -> Turning AC OFF")
                     
@@ -201,7 +203,7 @@ def main():
                     
                     # 3. Check if we need to fire the pending Enforcement Ping
                     if enforcement_pending and time.time() >= enforcement_time:
-                        state_str = "ON (Heat)" if enforcement_target else "OFF"
+                        state_str = "ON (Heat 30°C + Swing)" if enforcement_target else "OFF"
                         logging.info(f"Enforcement Ping: Resending power '{state_str}' to ensure AC caught it post-boot.")
                         tcl_cloud.set_mode(enforcement_target)
                         enforcement_pending = False
