@@ -73,6 +73,11 @@ class TCLCloud:
         self.sso_token = None
         self.at_token = None
 
+    def ensure_connected(self):
+        # Refresh AWS credentials proactively if older than 50 minutes
+        if not self.iot or (time.time() - self.creds_time > 3000):
+            self.connect()
+
     def connect(self):
         logging.info("Connecting to TCL AWS IoT...")
         if not TCL_EMAIL or not TCL_PASSWORD:
@@ -84,7 +89,6 @@ class TCLCloud:
         headers = {"appid": APP_ID, "ssotoken": self.sso_token, "accesstoken": self.at_token}
         resp = requests.get(LOAD_BALANCE_URL, headers=headers, verify=False).json()
         
-        # Invalidate tokens and retry once if rejected
         if "data" not in resp:
             logging.warning("TCL tokens expired during load balancing. Re-authenticating...")
             self.sso_token, self.at_token = fetch_tcl_tokens(TCL_EMAIL, TCL_PASSWORD)
@@ -107,10 +111,40 @@ class TCLCloud:
         )
         self.creds_time = time.time()
 
+    def get_ac_state(self):
+        """Fetches the AC's live reported state and last check-in timestamp from AWS IoT Shadow."""
+        try:
+            self.ensure_connected()
+            resp = self.iot.get_thing_shadow(thingName=AC1)
+            shadow = json.loads(resp['payload'].read().decode('utf-8'))
+            
+            reported = shadow.get("state", {}).get("reported", {})
+            meta_reported = shadow.get("metadata", {}).get("reported", {})
+            
+            timestamps = [
+                v.get("timestamp", 0)
+                for v in meta_reported.values()
+                if isinstance(v, dict) and "timestamp" in v
+            ]
+            last_reported_ts = max(timestamps) if timestamps else 0
+            
+            power = reported.get("powerSwitch")
+            mode = reported.get("workMode")
+            temp = reported.get("targetTemperature")
+            age = int(time.time() - last_reported_ts) if last_reported_ts else -1
+            logging.info(f"AC SHADOW STATE -> powerSwitch: {power} | workMode: {mode} | targetTemp: {temp}°C | Last Report: {age}s ago")
+            
+            return {
+                "reported": reported,
+                "last_reported_ts": last_reported_ts
+            }
+        except Exception as e:
+            logging.error(f"Failed to read AC shadow state: {e}")
+            self.iot = None
+            return None
+
     def set_mode(self, is_grid_on):
-        # Refresh AWS credentials proactively if older than 50 minutes
-        if not self.iot or (time.time() - self.creds_time > 3000):
-            self.connect()
+        self.ensure_connected()
             
         if is_grid_on:
             desired_state = {
@@ -118,8 +152,8 @@ class TCLCloud:
                 "power": "on",
                 "workMode": 4,             # 0=Auto, 1=Cool, 2=Dry, 3=Fan, 4=Heat
                 "targetTemperature": 30,
-                "verticalDirection": 1,    # 1 = Up-Down swing ON (0 = Off)
-                "horizontalDirection": 1,  # 1 = Left-Right swing ON (0 = Off)
+                "verticalDirection": 1,    # 1 = Up-Down swing ON
+                "horizontalDirection": 1,  # 1 = Left-Right swing ON
                 "generatorMode": 0, 
                 "turbo": 1
             }
@@ -131,6 +165,19 @@ class TCLCloud:
             
         payload = json.dumps({"state": {"desired": desired_state}}).encode('utf-8')
         self.iot.publish(topic=f"$aws/things/{AC1}/shadow/update", qos=1, payload=payload)
+
+def is_ac_in_target_state(reported, is_grid_on):
+    """Checks if the AC's reported shadow already matches the target state."""
+    if not reported:
+        return False
+    if is_grid_on:
+        return (
+            reported.get("powerSwitch") == 1 and
+            reported.get("workMode") == 4 and
+            reported.get("targetTemperature") == 30
+        )
+    else:
+        return reported.get("powerSwitch") == 0
 
 def get_plug_status(openapi):
     try:
@@ -145,7 +192,6 @@ def get_plug_status(openapi):
                 ping_resp = openapi.post(f'/v1.0/devices/{TUYA_DEVICE_ID}/commands', ping_cmd)
                 
                 if not ping_resp.get("success"):
-                    # WIDENED NET: Treat ANY ping failure as offline to prevent getting stuck
                     is_online = False
                     err_msg = ping_resp.get("msg", "Unknown error")
                     logging.info(f"Cache-Buster: Plug ping failed ({err_msg}). Assuming physically OFFLINE.")
@@ -168,45 +214,69 @@ def main():
     
     last_grid_state = None 
     
-    # Enforcement tracking variables
-    enforcement_pending = False
-    enforcement_time = 0
-    enforcement_target = None
+    # State-verified reinforcement tracking
+    verify_pending = False
+    verify_target = None
+    verify_deadline = 0
+    transition_time = 0
+    last_command_time = 0
     
     while True:
         try:
-            if tcl_cloud.iot is None:
-                tcl_cloud.connect()
-                
+            tcl_cloud.ensure_connected()
             is_grid_online = get_plug_status(tuya_api)
             
             if is_grid_online is None:
                 logging.warning("Grid status uncertain — holding current state.")
             else:
+                # Always inspect current AC shadow state before deciding to send commands
+                ac_state = tcl_cloud.get_ac_state()
+                
                 if is_grid_online != last_grid_state:
-                    if is_grid_online:
-                        logging.info("Grid is ON -> Turning AC ON (Heat Mode 30°C, Swing Up-Down/Left-Right ON, Grid Mode, Turbo Enabled)")
+                    transition_time = time.time()
+                    last_grid_state = is_grid_online
+                    
+                    if ac_state and is_ac_in_target_state(ac_state["reported"], is_grid_online):
+                        logging.info("AC is already in the desired state — skipping redundant command.")
+                        verify_pending = False
                     else:
-                        logging.info("Grid is OFF -> Turning AC OFF")
-                    
-                    # 1. Send immediate command
-                    tcl_cloud.set_mode(is_grid_online)
-                    last_grid_state = is_grid_online 
-                    
-                    # 2. Schedule the Enforcement Ping for 3 minutes (180s) later
-                    enforcement_pending = True
-                    enforcement_time = time.time() + 180
-                    enforcement_target = is_grid_online
-                    
+                        if is_grid_online:
+                            logging.info("Grid is ON -> Sending command: AC ON (Heat 30°C, Swing ON, Grid Mode, Turbo)")
+                        else:
+                            logging.info("Grid is OFF -> Sending command: AC OFF")
+                        
+                        tcl_cloud.set_mode(is_grid_online)
+                        last_command_time = time.time()
+                        
+                        verify_pending = True
+                        verify_target = is_grid_online
+                        verify_deadline = time.time() + 900  # Verify for up to 15 minutes
+                        
                 else:
-                    logging.info("Power state unchanged. Skipping redundant commands.")
-                    
-                    # 3. Check if we need to fire the pending Enforcement Ping
-                    if enforcement_pending and time.time() >= enforcement_time:
-                        state_str = "ON (Heat 30°C + Swing)" if enforcement_target else "OFF"
-                        logging.info(f"Enforcement Ping: Resending power '{state_str}' to ensure AC caught it post-boot.")
-                        tcl_cloud.set_mode(enforcement_target)
-                        enforcement_pending = False
+                    if verify_pending:
+                        if time.time() > verify_deadline:
+                            logging.warning("15-minute verification window expired — stopping reinforcement checks.")
+                            verify_pending = False
+                        elif ac_state is None:
+                            logging.warning("Could not read AC shadow this cycle — will retry verification next cycle.")
+                        elif is_ac_in_target_state(ac_state["reported"], verify_target):
+                            state_str = "ON (Heat 30°C)" if verify_target else "OFF"
+                            logging.info(f"Verified: AC confirmed {state_str} in shadow — reinforcement complete.")
+                            verify_pending = False
+                        else:
+                            ac_checked_in = ac_state["last_reported_ts"] >= transition_time
+                            # Only reinforce once the AC has actually booted/checked in after the power switch,
+                            # or every 4 minutes as a fallback if it stayed online without a new report.
+                            if ac_checked_in or (time.time() - last_command_time >= 240):
+                                state_str = "ON (Heat 30°C)" if verify_target else "OFF"
+                                reason = "AC online with mismatched state" if ac_checked_in else "periodic fallback"
+                                logging.info(f"Reinforcement ({reason}): Resending '{state_str}' command.")
+                                tcl_cloud.set_mode(verify_target)
+                                last_command_time = time.time()
+                            else:
+                                logging.info("AC still offline/booting since power change — holding reinforcement command until AC connects.")
+                    else:
+                        logging.info("Power state unchanged and verified. Skipping commands.")
             
         except Exception as e:
             logging.error(f"Loop error: {e}")
@@ -218,3 +288,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
